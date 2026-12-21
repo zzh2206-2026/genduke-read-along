@@ -1,0 +1,60 @@
+// Speech worker under GNU GPL. Rebuild as speech-worker.ts using Node.js.
+// npm install mespeak@2.0.2 pinyin-pro@3.29.5 esbuild@0.23.1
+// npx esbuild speech-worker.ts --bundle --platform=browser --target=es2022 --minify --outfile=speech-worker.js
+// Type-only dependency: type VoiceRequest = { text:string; lang:'en'|'zh';rate:string;voice:string };
+import { pinyin } from "pinyin-pro";
+type VoiceRequest = { text:string; lang:"en"|"zh"; rate:string; voice:string };
+
+// Only the raw WAV synthesis API is used. All dictionaries are bundled locally.
+const speaker: {
+  loadConfig: (config: unknown) => void;
+  loadVoice: (voice: unknown) => void;
+  speak: (text: string, options: Record<string, unknown>) => ArrayBuffer;
+} = require("mespeak");
+
+speaker.loadConfig(require("mespeak/src/mespeak_config.json"));
+speaker.loadVoice(require("mespeak/voices/en/en-us.json"));
+speaker.loadVoice(require("mespeak/voices/en/en.json"));
+speaker.loadVoice(require("mespeak/voices/zh.json"));
+
+function mandarin(text: string): string {
+  // meSpeak's old engine expects numbered syllables, including 5 for the neutral tone.
+  const syllables = pinyin(text, { type: "array", toneType: "num", nonZh: "consecutive", v: true });
+  return syllables.map((word, i) => {
+    if (/^[a-zü]+[0-5]$/i.test(word)) {
+      return (i && i % 8 === 0 ? " " : "") + word.replace(/ü/g, "v").replace(/0$/, "5");
+    }
+    return " " + word.replace(/[^\x20-\x7e]/g, " ") + " ";
+  }).join("").replace(/\s+([.,!?])/g, "$1").trim();
+}
+
+function speak({ text, lang, rate, voice }: VoiceRequest) {
+  const clean = text.normalize("NFKC").replace(/[。]/g, ".").replace(/[、；;]/g, ",")
+    .replace(/[’‘]/g, "'").replace(/[\x00-\x1f<>[\]]/g, " ").replace(/^\s*-+/, "").trim();
+  const words = clean.split(/\s+/).length;
+  // Short isolated words need a slower articulation than a full question or answer.
+  const speed = lang === "zh" ? 230 : words >= 4 ? 220 : words === 3 ? 197 : words === 2 ? 166 : 139;
+  const factor = 1 + Math.max(-40, Math.min(10, parseFloat(rate) || 0)) / 100;
+  const child = /Ana|Maisie|Yunxia/.test(voice);
+  const female = /Jenny|Aria|Sonia|Libby|Xiao/.test(voice);
+  const phrase = lang === "zh" ? mandarin(clean) : clean;
+  if (!phrase) throw new Error("缺少朗读文字");
+  const wav = speaker.speak(phrase, {
+    rawdata: true, nostop: true, speed: Math.round(speed * factor), amplitude: 95,
+    voice: lang === "zh" ? "zh" : voice.startsWith("en-GB") ? "en/en" : "en/en-us",
+    variant: child ? "f5" : female ? "f2" : undefined,
+    pitch: child ? 55 : female ? 49 : 47,
+  });
+  const samples = new Int16Array(wav, 44);
+  if (!samples.some((value) => Math.abs(value) > 160)) throw new Error("没有朗读音频");
+  return wav;
+}
+
+self.onmessage = ({ data }: MessageEvent<VoiceRequest>) => {
+  try {
+    const wav = speak(data);
+    self.postMessage(wav, { transfer: [wav] });
+  } catch {
+    self.postMessage(null);
+  }
+};
